@@ -153,6 +153,53 @@ class BeaconNode:
 
         return index
 
+    async def get_deposits(self, validator_index: int, cache: Redis) -> List[tuple[datetime.datetime, int]]:
+        """
+        Returns a list of deposits for a validator: [(timestamp, amount_wei), ...]
+        Uses beaconcha.in API.
+        """
+        cache_key = f"deposits_list_{validator_index}"
+
+        # Try to get from cache first
+        cached_data = await cache.get(cache_key)
+        if cached_data:
+            # Deserialize: list of [timestamp_iso, amount]
+            data = json.loads(cached_data)
+            return [(datetime.datetime.fromisoformat(ts), amount) for ts, amount in data]
+
+        url = f"https://beaconcha.in/api/v1/validator/{validator_index}/deposits"
+        resp = await self.client.get_w_backoff(url=url)
+        BEACONCHAIN_REQUEST_COUNT.inc()
+
+        if resp.status_code != 200:
+            logger.error(f"Error fetching deposits from beaconcha.in: {resp.content}")
+            # Fallback: return single initial deposit of 32 ETH at genesis.
+            return [(GENESIS_DATETIME, 32 * 10**18)]
+
+        data = resp.json()["data"]
+        
+        deposits = []
+        if isinstance(data, list):
+            for deposit in data:
+                # beaconcha.in returns 'amount' (Gwei) and 'valid_from' (epoch).
+                # We calculate timestamp from the epoch.
+                amount_wei = deposit["amount"] * 10**9
+                epoch = deposit.get("valid_from", 0)
+                ts = GENESIS_DATETIME + datetime.timedelta(seconds=epoch * SLOTS_PER_EPOCH * SLOT_TIME)
+                deposits.append((ts, amount_wei))
+        elif isinstance(data, dict):
+             amount_wei = data["amount"] * 10**9
+             epoch = data.get("valid_from", 0)
+             ts = GENESIS_DATETIME + datetime.timedelta(seconds=epoch * SLOTS_PER_EPOCH * SLOT_TIME)
+             deposits.append((ts, amount_wei))
+
+        # Cache
+        # Serialize: [(timestamp_iso, amount), ...]
+        cache_data = [(ts.isoformat(), amount) for ts, amount in deposits]
+        await cache.set(cache_key, json.dumps(cache_data), ex=3600)
+
+        return deposits
+
     async def get_slot_proposer_data(self, slot: int) -> SlotProposerData:
         url = f"{self.BASE_URL}/eth/v2/beacon/blocks/{slot}"
 

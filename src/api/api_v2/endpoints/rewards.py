@@ -518,48 +518,95 @@ async def rewards(
             continue
         prev_balance = initial_balances[validator_index]
 
+        # Fetch deposits for this validator
+        validator_deposits = await beacon_node.get_deposits(validator_index, cache)
+        # Sort by timestamp just in case
+        validator_deposits.sort(key=lambda x: x[0])
+
+        # Calculate initial total deposited up to the start of the period.
+        # We track deposits by timestamp to correctly handle mid-period top-ups.
+        
+        prev_balance = initial_balance
+        
+        # Initialize running total deposited up to prev_balance timestamp.
+        if prev_balance.slot == 0:
+            prev_ts = GENESIS_DATETIME
+        else:
+            prev_ts = beacon_node.datetime_for_slot(prev_balance.slot, pytz.UTC)
+
+        running_total_deposited = 0
+        for ts, amount in validator_deposits:
+            if ts <= prev_ts:
+                running_total_deposited += amount
+
         validator_withdrawals = [w for w in all_withdrawals if w.validator_index == validator_index]
+        
         for eod_balance in [eodb for eodb in eod_balances if eodb.validator_index == validator_index]:
             if eod_balance.slot < activation_slots[validator_index]:
                 # End of day balance before validator was activated -> discard
                 continue
 
-            amount_earned_wei = Decimal(1e18) * (eod_balance.balance - prev_balance.balance)
-
-            # Account for withdrawals
-            amount_withdrawn_this_day_wei = 0
+            eod_ts = beacon_node.datetime_for_slot(eod_balance.slot, pytz.UTC)
+            
+            # Identify deposits in this period (prev_ts < ts <= eod_ts)
+            deposits_this_day_wei = 0
+            for ts, amount in validator_deposits:
+                if prev_ts < ts <= eod_ts:
+                    deposits_this_day_wei += amount
+            
+            # Identify withdrawals in this period
+            withdrawals_this_day_wei = 0
             for w in validator_withdrawals:
                 if eod_balance.slot >= w.slot > prev_balance.slot:
-                    if w.amount_gwei > 8 * Decimal(1e9):
-                        # Assume full withdrawal
-                        if w.amount_gwei < 32 * Decimal(1e9):
-                            raise HTTPException(
-                                status_code=500,
-                                detail=f"Full withdrawal for {validator_index} with <32 ETH leads to negative income"
-                            )
-                        amount_withdrawn_this_day_wei += (w.amount_gwei % (32 * Decimal(1e9))) * Decimal(1e9)
-                    else:
-                        amount_withdrawn_this_day_wei += w.amount_gwei * Decimal(1e9)
-            amount_earned_wei += amount_withdrawn_this_day_wei
+                    withdrawals_this_day_wei += w.amount_gwei * Decimal(1e9)
 
-            date = beacon_node.datetime_for_slot(
-                slot=eod_balance.slot,
-                timezone=pytz.UTC,
-            )
+            # Calculate Rewards (Income on Accrual)
+            # Rewards = (End - Start) + Withdrawals - Deposits
+            # Note: eod_balance.balance is Decimal ETH (from tables.py), so we convert to Wei.
+            
+            balance_change_wei = (Decimal(eod_balance.balance) - Decimal(prev_balance.balance)) * Decimal(1e18)
+            amount_earned_wei = balance_change_wei + withdrawals_this_day_wei - deposits_this_day_wei
+
+            # Calculate Taxable Withdrawal (Income on Withdrawal)
+            # Principal_Start = min(Total_Deposited_Start, Start_Balance)
+            # Principal_End = min(Total_Deposited_End, End_Balance)
+            # Principal_Withdrawn = Principal_Start + Deposits_Today - Principal_End
+            
+            total_deposited_start = running_total_deposited
+            total_deposited_end = running_total_deposited + deposits_this_day_wei
+            
+            start_balance_wei = Decimal(prev_balance.balance) * Decimal(1e18)
+            end_balance_wei = Decimal(eod_balance.balance) * Decimal(1e18)
+            
+            principal_start = min(Decimal(total_deposited_start), start_balance_wei)
+            principal_end = min(Decimal(total_deposited_end), end_balance_wei)
+            
+            principal_withdrawn = principal_start + Decimal(deposits_this_day_wei) - principal_end
+            
+            # Taxable = Withdrawal - Principal_Withdrawn
+            # Ensure non-negative
+            taxable_withdrawal_amount_wei = max(Decimal(0), Decimal(withdrawals_this_day_wei) - principal_withdrawn)
+
+            date = eod_ts # Already calculated
+            
             consensus_layer_rewards[validator_index].append(
                 RewardForDate.construct(
                     date=date,
                     amount_wei=amount_earned_wei,
                 )
             )
-            if amount_withdrawn_this_day_wei > 0:
+            
+            if withdrawals_this_day_wei > 0:
                 withdrawals[validator_index].append(
                     RewardForDate.construct(
                         date=date,
-                        amount_wei=amount_withdrawn_this_day_wei
+                        amount_wei=taxable_withdrawal_amount_wei
                     )
                 )
+
             prev_balance = eod_balance
+            prev_ts = eod_ts
+            running_total_deposited = total_deposited_end
 
         # Sum in case multiple blocks proposed on same day
         exec_layer_rewards_for_date = defaultdict(int)
